@@ -34,31 +34,52 @@ if (key_hit[0])
     menu_items = main_items;
     menu_index = 0;
 }
+
 else if (menu_open)
 {
     var count = array_length(menu_items);
-    menu_index = (menu_index + key_hit[2] - key_hit[1] + count) mod count;
-    
-    if (key_hit[3] || key_hit[4])
+
+    var move_up = key_hit[1] || key_hit[5];
+    var move_down = key_hit[2] || key_hit[6];
+
+    menu_index = (menu_index + move_down - move_up + count) mod count;
+
+    var go_back = key_hit[7] || key_hit[8] || key_hit[9] || key_hit[11];
+
+    if (go_back)
+    {
+        if (info_open)
+        {
+            info_open = false;
+            menu_items = main_items;
+            menu_index = 1;
+        }
+        else
+        {
+            menu_open = false;
+        }
+    }
+
+    else if (key_hit[3] || key_hit[4] || key_hit[10] || key_hit[12])
     {
         switch (menu_items[menu_index])
         {
             case "GOD MODE":
                 global.mod_god_mode = !global.mod_god_mode;
                 break;
-            
+
             case "GAME INFO":
                 info_open = true;
                 menu_items = info_items;
                 menu_index = 0;
                 break;
-            
+
             case "BACK":
                 info_open = false;
                 menu_items = main_items;
                 menu_index = 1; // Return to Game Info
                 break;
-            
+
             case "CLOSE":
                 menu_open = false;
                 break;
@@ -67,7 +88,7 @@ else if (menu_open)
 }
 
 // Keep blocking input until the keys are released, even after closing the menu.
-// This stops the same Enter or Space press from affecting the game.
+// This stops the key that closed the menu from affecting the game.
 if (menu_open || block_input)
 {
     block_input = menu_open || any_key;

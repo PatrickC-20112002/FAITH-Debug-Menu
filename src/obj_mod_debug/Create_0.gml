@@ -21,9 +21,24 @@ info_open = false;
 players = [obj_CH1_john, obj_CH2_john, obj_CH2P_john, obj_john, obj_survivalJohn];
 
 // Track which menu keys are held and which were just pressed.
-keys = [vk_f1, vk_up, vk_down, vk_enter, vk_space];
-key_down = [false, false, false, false, false];
-key_hit = [false, false, false, false, false];
+keys = [
+    vk_f1,
+    vk_up,
+    vk_down,
+    vk_enter,
+    vk_space,
+    ord("W"),
+    ord("S"),
+    vk_escape,
+    vk_backspace,
+    ord("A"),
+    ord("D"),
+    vk_left,
+    vk_right
+];
+
+key_down = array_create(array_length(keys), false);
+key_hit = array_create(array_length(keys), false);
 block_input = false;
 
 // The screen effects draw at depth -999999. Draw the menu just above them.

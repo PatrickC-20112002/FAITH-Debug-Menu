@@ -8,8 +8,10 @@ const path = require('node:path');
 
 const SRC = path.join(__dirname, '..', '..', 'src', 'obj_mod_debug');
 const PLAYERS = ['obj_CH1_john', 'obj_CH2_john', 'obj_CH2P_john', 'obj_john', 'obj_survivalJohn'];
-const F1 = 112, UP = 38, DOWN = 40, ENTER = 13, SPACE = 32, ESCAPE = 27, LEFT = 37;
-const KEYS = [F1, UP, DOWN, ENTER, SPACE, ESCAPE, LEFT];
+const F1 = 112, UP = 38, DOWN = 40, ENTER = 13, SPACE = 32, ESCAPE = 27, BACKSPACE = 8, LEFT = 37, RIGHT = 39;
+const [W, A, S, D, X] = [...'WASDX'].map(letter => letter.charCodeAt(0));
+const KEYS = [F1, UP, DOWN, ENTER, SPACE, ESCAPE, BACKSPACE, LEFT, RIGHT, W, A, S, D, X]; // The menu ignores X
+const UP_KEYS = [UP, W], DOWN_KEYS = [DOWN, S], SELECT_KEYS = [ENTER, SPACE, D, RIGHT], BACK_KEYS = [ESCAPE, BACKSPACE, A, LEFT];
 
 // Recreate the keyboard handling found in FAITH.exe.
 // io_clear() wipes both the raw and per-frame state, so a repeat key message
@@ -37,8 +39,10 @@ class Game {
         const env = this.env = {
             global: this.global, obj_mod_debug: 'controller', noone: -4, room: 1, room_speed: 15,
             vk_f1: F1, vk_up: UP, vk_down: DOWN, vk_enter: ENTER, vk_space: SPACE,
+            vk_escape: ESCAPE, vk_backspace: BACKSPACE, vk_left: LEFT, vk_right: RIGHT, ord: s => s.codePointAt(0),
             fnt_JP: 2, fa_left: 0, fa_top: 0, c_black: 0, c_maroon: 128, c_red: 255, c_lime: 65280, c_aqua: 16776960, c_yellow: 65535, c_white: 16777215, c_gray: 8421504,
             variable_global_exists: n => n in game.global,
+            array_create: (size, value = 0) => new Array(size).fill(value),
             array_length: a => a.length, max: Math.max, min: Math.min, ceil: Math.ceil, round: Math.round, string: String,
             keyboard_check_direct: k => kb.physical.has(k),
             keyboard_check_pressed: k => kb.seen.pressed.has(k),
@@ -92,7 +96,10 @@ class Game {
         return visible;
     }
     render() { this.calls = []; this.events.Draw_64(this.c); return this.calls; }
-    tap(key) { this.kb.press(key); const seen = [this.frame()]; this.kb.release(key); seen.push(this.frame(), this.frame()); return seen.flat(); }
+    hold(keys, frames) { for (const k of keys) this.kb.press(k); return Array.from({ length: frames }, () => this.frame()).flat(); }
+    release(keys) { for (const k of keys) this.kb.release(k); return [this.frame(), this.frame()].flat(); }
+    // Press the given keys together for one frame, then release them.
+    tap(...keys) { return [...this.hold(keys, 1), ...this.release(keys)]; }
 }
 const start = () => { const g = new Game(); g.c = g.createController(1); return g; };
 
@@ -124,7 +131,7 @@ test('a tap shorter than one frame still counts', () => {
 
 test('the game sees no key while the menu is used, or from the key that closes it', () => {
     const g = start();
-    const seen = [F1, DOWN, UP, UP, DOWN, ENTER, LEFT, ESCAPE, SPACE, DOWN, ENTER, LEFT, ENTER, DOWN].flatMap(k => g.tap(k));
+    const seen = [F1, DOWN, UP, UP, DOWN, ENTER, X, SPACE, DOWN, ENTER, X, ENTER, DOWN].flatMap(k => g.tap(k));
     assert.ok(g.c.menu_open && g.c.menu_index === 2);
     g.kb.press(ENTER);
     for (let i = 0; i < 20; i++) seen.push(...g.frame());
@@ -154,6 +161,119 @@ test('Game Info opens once per press, goes back, and F1 always reopens the main 
     g.tap(ENTER); g.tap(F1); assert.ok(!g.c.menu_open);
     g.tap(F1); assert.ok(g.c.menu_open && !g.c.info_open && g.c.menu_index === 0);
     assert.ok(!g.global.mod_god_mode);
+});
+
+// Open the menu with the cross on the given row, and Game Info if asked.
+const openMenu = (row = 0, info = false) => {
+    const g = start(); g.tap(F1);
+    for (let i = 0; i < row; i++) g.tap(DOWN);
+    if (info) g.tap(ENTER);
+    assert.ok(g.c.menu_open && g.c.info_open === info);
+    return g;
+};
+const state = g => [g.c.menu_open, g.c.info_open, g.c.menu_index, g.c.menu_items.length];
+
+test('every navigation key moves one row, wraps, and moves once when held', () => {
+    for (const [keys, rows] of [[UP_KEYS, [2, 1, 0]], [DOWN_KEYS, [1, 2, 0]]]) for (const key of keys) {
+        const g = openMenu();
+        for (const row of rows) { g.tap(key); assert.strictEqual(g.c.menu_index, row, `key ${key}`); }
+        g.hold([key], 20); assert.strictEqual(g.c.menu_index, rows[0], `held ${key}`);
+    }
+});
+
+test('every select key works on every row and acts once when held', () => {
+    for (const key of SELECT_KEYS) {
+        let g = openMenu(0); g.hold([key], 20); assert.strictEqual(g.global.mod_god_mode, true, `key ${key}`);
+        g.release([key]); g.tap(key); assert.strictEqual(g.global.mod_god_mode, false);
+        g = openMenu(1); g.hold([key], 20); assert.deepStrictEqual(state(g), [true, true, 0, 1], 'Game Info stays open');
+        g.release([key]); g.tap(key); assert.deepStrictEqual(state(g), [true, false, 1, 3], 'BACK');
+        g = openMenu(2); g.tap(key); assert.ok(!g.c.menu_open, 'CLOSE');
+    }
+});
+
+test('every back key leaves Game Info first, then closes the main menu', () => {
+    for (const key of BACK_KEYS) {
+        const g = openMenu(1, true);
+        g.hold([key], 20); assert.deepStrictEqual(state(g), [true, false, 1, 3], `held ${key} goes back one level`);
+        g.release([key]); g.hold([key], 20); assert.ok(!g.c.menu_open, `key ${key} closes`);
+        g.release([key]); g.tap(key); assert.ok(!g.c.menu_open, 'back never opens the menu');
+        g.tap(F1); assert.deepStrictEqual(state(g), [true, false, 0, 3]);
+        assert.ok(!g.global.mod_god_mode);
+    }
+});
+
+test('alternative keys pressed together count as one press', () => {
+    let g = openMenu(); g.tap(...DOWN_KEYS); assert.strictEqual(g.c.menu_index, 1);
+    g.tap(...UP_KEYS); assert.strictEqual(g.c.menu_index, 0);
+    g.tap(...UP_KEYS, ...DOWN_KEYS); assert.strictEqual(g.c.menu_index, 0, 'opposite keys cancel out');
+    g.tap(...SELECT_KEYS); assert.ok(g.global.mod_god_mode);
+    g = openMenu(1, true); g.tap(...BACK_KEYS); assert.deepStrictEqual(state(g), [true, false, 1, 3]);
+    g.tap(...BACK_KEYS); assert.ok(!g.c.menu_open);
+});
+
+test('Left matches A and Right matches D, alone, together and held', () => {
+    for (const keys of [[A], [LEFT], [A, LEFT]]) {
+        const g = openMenu(1, true), seen = g.hold(keys, 20);
+        assert.deepStrictEqual(state(g), [true, false, 1, 3], `back with ${keys}`);
+        assert.deepStrictEqual([...seen, ...g.release(keys), ...g.hold(keys, 20), ...g.release(keys)], []);
+        assert.ok(!g.c.menu_open);
+    }
+    for (const keys of [[D], [RIGHT], [D, RIGHT]]) {
+        const g = openMenu(1), seen = g.hold(keys, 20);
+        assert.deepStrictEqual(state(g), [true, true, 0, 1], `select with ${keys}`);
+        assert.deepStrictEqual([...seen, ...g.release(keys)], []);
+    }
+    const g = openMenu(); g.tap(LEFT, RIGHT); assert.ok(!g.c.menu_open && !g.global.mod_god_mode, 'back wins');
+});
+
+test('back wins over select, and F1 wins over everything', () => {
+    let g = openMenu(); g.tap(A, D); assert.ok(!g.c.menu_open && !g.global.mod_god_mode);
+    g = openMenu(1, true); g.tap(ESCAPE, ENTER); assert.deepStrictEqual(state(g), [true, false, 1, 3]);
+    g = openMenu(); g.tap(F1, ENTER, S, A); assert.ok(!g.c.menu_open && !g.global.mod_god_mode);
+});
+
+test('holding one key does not block or repeat its alternative', () => {
+    const g = openMenu();
+    g.hold([S], 5); g.tap(DOWN); assert.strictEqual(g.c.menu_index, 2);
+    g.frame(); g.release([S]); assert.strictEqual(g.c.menu_index, 2);
+});
+
+test('the new keys reach the game untouched while the menu is closed', () => {
+    const g = start();
+    for (const key of [W, A, S, D, LEFT, RIGHT, ESCAPE, BACKSPACE]) assert.deepStrictEqual(g.tap(key), [key, key]);
+    assert.ok(!g.c.menu_open && g.kb.clears === 0);
+});
+
+test('no menu key leaks into the game while the menu is open', () => {
+    for (const key of KEYS) for (const info of [false, true]) {
+        const g = openMenu(1, info);
+        assert.deepStrictEqual([...g.hold([key], 20), ...g.release([key])], [], `key ${key} info=${info}`);
+    }
+});
+
+test('a key that closes the menu stays hidden until it is released', () => {
+    for (const [row, keys] of [[0, [F1]], [0, BACK_KEYS], [2, SELECT_KEYS]]) for (const key of keys) {
+        const g = openMenu(row);
+        const seen = g.hold([key], 20); assert.ok(!g.c.menu_open);
+        assert.deepStrictEqual([...seen, ...g.release([key])], [], `key ${key}`);
+        assert.deepStrictEqual(g.tap(key === F1 ? LEFT : key), key === F1 ? [LEFT, LEFT] : [key, key], 'the next press reaches the game');
+    }
+});
+
+test('a tap shorter than one frame closes the menu without leaking', () => {
+    for (const key of BACK_KEYS) {
+        const g = openMenu(); g.kb.press(key); g.kb.release(key);
+        assert.deepStrictEqual([g.frame(), g.frame()].flat(), []); assert.ok(!g.c.menu_open);
+    }
+});
+
+test('a movement key held while the menu opens and closes does not move the cross', () => {
+    const g = start();
+    assert.deepStrictEqual(g.hold([W], 2), [W, W]);
+    assert.deepStrictEqual(g.tap(F1), []); assert.strictEqual(g.c.menu_index, 0);
+    assert.deepStrictEqual([...g.tap(ESCAPE), ...g.hold([], 10)], [], 'hidden until W is released too');
+    assert.ok(!g.c.menu_open);
+    assert.deepStrictEqual(g.release([W]), []); assert.deepStrictEqual(g.tap(W), [W, W]);
 });
 
 test('God Mode covers every player type and turns off again', () => {

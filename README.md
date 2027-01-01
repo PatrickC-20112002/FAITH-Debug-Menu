@@ -18,8 +18,9 @@ God Mode is off each time the game starts. The mod has no code that writes saves
 | Key | Action |
 | --- | --- |
 | F1 | Open or close the menu |
-| Up / Down | Move the cross |
-| Enter or Space | Select |
+| W / S or Up / Down | Move the cross |
+| D, Right, Enter or Space | Select |
+| A, Left, Escape or Backspace | Go back, or close the main menu |
 
 The menu hides the keyboard from the game while it is open, but the game is not paused.
 
