@@ -1,0 +1,55 @@
+# Allow-list: everything is ignored unless it is re-included here, so game
+# files and private material cannot be committed by accident.
+/*
+!/src/
+!/tests/
+!/tools/
+!/LICENSE
+
+# Still ignored inside the re-included folders.
+/tools/isolation/
+/tests/isolation/
+.*
+*.md
+!/.gitignore
+!/README.md
+
+# Game data, saves and extracted assets
+*.win
+*.dat
+*.csv
+*.sav
+*.ini
+*.vdf
+*.ogg
+*.wav
+*.mp3
+*.mp4
+*.mov
+*.png
+*.jpg
+*.gif
+decompiled/
+
+# Binaries, builds and patches
+*.exe
+*.dll
+*.pdb
+*.zip
+*.7z
+*.rar
+*.xdelta
+*.bps
+bin/
+obj/
+build/
+dist/
+
+# Dependencies, logs and temporary files
+node_modules/
+packages/
+venv/
+__pycache__/
+*.log
+*.tmp
+*.bak
