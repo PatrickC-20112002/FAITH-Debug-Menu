@@ -13,6 +13,7 @@ $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 
 $root    = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $events  = Join-Path $root 'src\obj_mod_debug'
+$scripts = Join-Path $root 'src\scripts'
 $work    = Join-Path $root 'workspace\build\mod'
 $libs    = Join-Path $work 'modlib'; $builder = Join-Path $work 'builder'; $source = Join-Path $work 'builder-src'
 $InputData  = (Resolve-Path -LiteralPath $InputData).Path
@@ -34,5 +35,5 @@ Copy-Item -LiteralPath (Join-Path $libs 'Magick.Native-Q8-x64.dll') -Destination
 
 # Remove old output so a failed build cannot be mistaken for a successful one.
 if (Test-Path -LiteralPath $OutputData) { Remove-Item -LiteralPath $OutputData }
-& dotnet (Join-Path $builder 'ModBuilder.dll') $InputData $events $OutputData
+& dotnet (Join-Path $builder 'ModBuilder.dll') $InputData $events $scripts $OutputData
 if ($LASTEXITCODE -ne 0) { throw 'The debug menu was not built.' }

@@ -36,7 +36,7 @@ draw_set_alpha(1);
 
 // Info rows are read-only. Add the selectable options underneath them.
 var title = "DEBUG MENU";
-var hint = "F1: CLOSE";
+var hint = "F1 OR L3+R3: CLOSE";
 var labels = [];
 var values = [];
 var colors = [];

@@ -41,5 +41,20 @@ key_down = array_create(array_length(keys), false);
 key_hit = array_create(array_length(keys), false);
 block_input = false;
 
+// The controller gate checks this before passing input to the game.
+// Reset it here in case the game restarted with the menu open.
+global.mod_block_gamepad = false;
+
+// Remember the last stick direction so one push only moves the menu once.
+// 0 means centred, then 1-4 are up, down, left and right.
+pad_slot = -1;
+pad_time = 0;
+pad_dpad = [false, false, false, false, false];
+pad_stick = 0;
+pad_stick_used = false; // Keep gameplay blocked until the stick is centred.
+pad_combo = false;      // Stops a held L3 + R3 from toggling the menu again.
+pad_held = false;
+block_pad = false;
+
 // The screen effects draw at depth -999999. Draw the menu just above them.
 menu_depth = -1000000;

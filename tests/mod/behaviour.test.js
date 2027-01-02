@@ -7,11 +7,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SRC = path.join(__dirname, '..', '..', 'src', 'obj_mod_debug');
+const GATE = path.join(__dirname, '..', '..', 'src', 'scripts', 'mod_gamepad_gate.gml');
 const PLAYERS = ['obj_CH1_john', 'obj_CH2_john', 'obj_CH2P_john', 'obj_john', 'obj_survivalJohn'];
 const F1 = 112, UP = 38, DOWN = 40, ENTER = 13, SPACE = 32, ESCAPE = 27, BACKSPACE = 8, LEFT = 37, RIGHT = 39;
 const [W, A, S, D, X] = [...'WASDX'].map(letter => letter.charCodeAt(0));
 const KEYS = [F1, UP, DOWN, ENTER, SPACE, ESCAPE, BACKSPACE, LEFT, RIGHT, W, A, S, D, X]; // The menu ignores X
 const UP_KEYS = [UP, W], DOWN_KEYS = [DOWN, S], SELECT_KEYS = [ENTER, SPACE, D, RIGHT], BACK_KEYS = [ESCAPE, BACKSPACE, A, LEFT];
+
+const GATED = ['gamepad_button_check', 'gamepad_button_check_pressed', 'gamepad_button_check_released', 'gamepad_axis_value', 'gamepad_hat_value'];
+
+// Real values: 32769-32771, 32778 and 32781-32786 are the numbers in the game's own code.
+const GP = { gp_face1: 32769, gp_face2: 32770, gp_face3: 32771, gp_start: 32778, gp_stickl: 32779, gp_stickr: 32780, gp_padu: 32781, gp_padd: 32782, gp_padl: 32783, gp_padr: 32784, gp_axislh: 32785, gp_axislv: 32786 };
 
 // Recreate the keyboard handling found in FAITH.exe.
 // io_clear() wipes both the raw and per-frame state, so a repeat key message
@@ -33,6 +39,7 @@ class Keyboard {
 class Game {
     constructor() {
         this.kb = new Keyboard(); this.global = {}; this.controllers = []; this.calls = [];
+        this.pads = {}; this.time = 0; this.global.GPSLOT = -1;
         this.gui = [1920, 1080]; this.roomName = 'rm_TEST_ROOM';
         this.draw = { font: 7, color: 123, alpha: 0.5, halign: 1, valign: 2 };
         const game = this, kb = this.kb, draw = this.draw;
@@ -48,8 +55,9 @@ class Game {
             keyboard_check_pressed: k => kb.seen.pressed.has(k),
             keyboard_check_released: k => kb.seen.released.has(k),
             io_clear: () => kb.io_clear(),
-            instance_find: (o, n) => o === 'controller' ? (game.controllers[n]?.id ?? -4) : (o.instance ?? -4),
-            instance_exists: o => o.instance != null,
+            // Both functions ignore deactivated instances, as GameMaker does.
+            instance_find: (o, n) => o === 'controller' ? (game.active()[n]?.id ?? -4) : (o.instance ?? -4),
+            instance_exists: o => o === 'controller' ? game.active().length > 0 : o.instance != null,
             instance_destroy: () => { game.controllers = game.controllers.filter(c => c !== game.current); },
             room_get_name: () => game.roomName, object_get_name: o => o,
             display_get_gui_width: () => game.gui[0], display_get_gui_height: () => game.gui[1], string_width: s => s.length * 27,
@@ -66,6 +74,26 @@ class Game {
             get debugInvincible() { return this.instance?.debugInvincible; },
             set debugInvincible(v) { if (this.instance) this.instance.debugInvincible = v; },
         };
+        // The real gamepad functions. They record their arguments and return game.pad.
+        // Calls from the menu read the simulated controllers in game.pads instead.
+        this.pad = {}; this.padCalls = []; this.fromGate = false;
+        const device = {
+            gamepad_button_check: (p, b) => p.down.has(b),
+            gamepad_button_check_pressed: (p, b) => p.down.has(b) && !p.before.has(b),
+            gamepad_button_check_released: (p, b) => !p.down.has(b) && p.before.has(b),
+            gamepad_axis_value: (p, a) => p.axes[a] ?? 0,
+            gamepad_hat_value: p => p.hat,
+        };
+        for (const name of GATED) env[name] = (...args) => {
+            if (game.fromGate) { game.padCalls.push([name, ...args]); return game.pad[name]; }
+            assert.strictEqual(typeof args[0], 'number', 'the menu converts the slot');
+            return device[name](game.pads[args[0]], args[1]);
+        };
+        Object.assign(env, GP, { real: Number, abs: Math.abs, gamepad_is_connected: slot => slot in game.pads });
+        Object.defineProperty(env, 'current_time', { get: () => game.time });
+        const gate = fs.readFileSync(GATE, 'utf8');
+        const names = [...gate.matchAll(/^function (\w+)/gm)].map(m => m[1]);
+        this.gate = new Function('env', `with (env) { ${gate}; return { ${names} }; }`)(env);
         this.events = {};
         for (const e of ['Create_0', 'Step_0', 'Step_1', 'Draw_64']) this.events[e] = this.compile(e);
     }
@@ -83,16 +111,29 @@ class Game {
             }));
         };
     }
+    active() { return this.deactivated ? [] : this.controllers; }
+    // Read the controller the way the game does, through the redirected calls.
+    readPad(slot = '0', code = 32769) {
+        this.fromGate = true;
+        try { return GATED.map(name => this.gate['mod_' + name](slot, code)); } finally { this.fromGate = false; }
+    }
+    // Like obj_debugBoi: the highest connected slot, stored as text.
+    connect(slot, ...down) { this.pads[slot] = { down: new Set(down), before: new Set(), axes: {}, hat: 0 }; this.pickSlot(); return this.pads[slot]; }
+    disconnect(slot) { delete this.pads[slot]; this.pickSlot(); }
+    pickSlot() { const all = Object.keys(this.pads).map(Number); this.global.GPSLOT = all.length ? String(Math.max(...all)) : -1; }
+    blocked() { return this.gate.mod_gamepad_blocked(); }
     createController(id) { const c = { id, depth: 0 }; this.controllers.push(c); this.events.Create_0(c); return c; }
     createPlayer(name) { return this.env[name].instance = { debugInvincible: 0, x: 100.5, y: 200, object_index: name }; }
     // Return the input left for the game after Begin Step.
     frame(duringStep = () => {}) {
         for (const k of this.kb.physical) if (!this.kb.raw.pressed.has(k)) this.kb.message(k); // Simulate key repeat
         this.kb.latch();
-        for (const c of [...this.controllers]) this.events.Step_1(c);
+        this.time += 67;
+        for (const c of [...this.active()]) this.events.Step_1(c);
         const visible = this.kb.visible();
         duringStep();
-        for (const c of [...this.controllers]) this.events.Step_0(c);
+        for (const c of [...this.active()]) this.events.Step_0(c);
+        for (const p of Object.values(this.pads)) p.before = new Set(p.down);
         return visible;
     }
     render() { this.calls = []; this.events.Draw_64(this.c); return this.calls; }
@@ -351,4 +392,261 @@ test('each menu shows its own content with white labels and coloured values', ()
     for (const value of ['rm_TEST_ROOM', 'obj_john', '100.5, 200', '15 FPS']) assert.strictEqual(color(value), 16776960, value);
     assert.strictEqual(color('ROOM'), 16777215); assert.strictEqual(color('GOD MODE'), undefined);
     g.frame(); assert.strictEqual(g.c.depth, -1000000);
+});
+
+// Controller gate. HELD is a controller with everything in use, IDLE an untouched one.
+const HELD = [true, true, true, -0.75, 9], IDLE = [false, false, false, 0, 0];
+const holdPad = g => { GATED.forEach((name, i) => { g.pad[name] = HELD[i]; }); return g; };
+
+test('with the menu closed, every controller call passes through unchanged', () => {
+    const g = holdPad(start());
+    for (const [slot, code] of [['0', 32769], [4, 32786], [-1, 0], ['11', 32780]]) {
+        g.padCalls = [];
+        assert.deepStrictEqual(g.readPad(slot, code), HELD);
+        assert.deepStrictEqual(g.padCalls, GATED.map(name => [name, slot, code]), 'one original call each, same arguments');
+    }
+    for (const odd of [undefined, 0, 1, 0.01, 'text']) {
+        for (const name of GATED) g.pad[name] = odd;
+        assert.deepStrictEqual(g.readPad(), GATED.map(() => odd), 'results are not converted');
+    }
+});
+
+test('the controller works before the menu object exists', () => {
+    const g = holdPad(new Game());
+    assert.deepStrictEqual(g.readPad(), HELD);
+});
+
+test('an open menu hides the controller from the game but not from the menu', () => {
+    const g = holdPad(start());
+    g.kb.press(F1);
+    g.frame(() => assert.deepStrictEqual(g.readPad(), IDLE, 'blocked in the frame that opens the menu'));
+    g.kb.release(F1);
+    for (const key of [DOWN, ENTER, X, ESCAPE]) { g.tap(key); assert.ok(g.c.menu_open); assert.deepStrictEqual(g.readPad(), IDLE); }
+    assert.strictEqual(g.padCalls.length, 0);
+    const pad = g.connect(0, GP.gp_face1); pad.axes[GP.gp_axislv] = -0.75;
+    assert.ok(g.env.gamepad_button_check(0, GP.gp_face1) && g.env.gamepad_axis_value(0, GP.gp_axislv) === -0.75, 'the original functions still work');
+});
+
+test('the controller returns in the frame that closes the menu, however it is closed', () => {
+    for (const [row, keys] of [[0, [F1]], [0, BACK_KEYS], [2, SELECT_KEYS]]) for (const key of keys) {
+        const g = holdPad(openMenu(row));
+        assert.deepStrictEqual(g.readPad(), IDLE);
+        g.kb.press(key);
+        for (let i = 0; i < 5; i++) g.frame(() => assert.deepStrictEqual(g.readPad(), HELD, `key ${key} still held`));
+    }
+});
+
+test('notes and the pause screen get the controller even if the menu was open', () => {
+    const g = holdPad(openMenu());
+    g.frame(() => { g.deactivated = true; assert.deepStrictEqual(g.readPad(), HELD, 'in the same frame'); });
+    for (let i = 0; i < 5; i++) { g.frame(); assert.deepStrictEqual(g.readPad(), HELD); }
+    g.deactivated = false; g.frame();
+    assert.ok(g.c.menu_open); assert.deepStrictEqual(g.readPad(), IDLE, 'the menu is still open afterwards');
+    g.tap(F1); assert.deepStrictEqual(g.readPad(), HELD);
+});
+
+test('a removed, restarted or duplicate menu never leaves the controller blocked', () => {
+    let g = holdPad(openMenu()); g.controllers = [];
+    assert.deepStrictEqual(g.readPad(), HELD, 'removed');
+    g.createController(2); assert.deepStrictEqual(g.readPad(), HELD, 'restarted');
+    g.frame(); assert.deepStrictEqual(g.readPad(), HELD);
+
+    // Entering the loading room again adds a second menu, which removes itself.
+    g = holdPad(openMenu()); g.createController(2); g.frame();
+    assert.strictEqual(g.controllers.length, 1);
+    assert.ok(g.c.menu_open); assert.deepStrictEqual(g.readPad(), IDLE, 'the open menu still blocks');
+    g.tap(F1); assert.deepStrictEqual(g.readPad(), HELD);
+});
+
+test('the gate always matches the menu, including after a room change', () => {
+    const g = holdPad(start());
+    for (let i = 0; i < 40; i++) {
+        if (i % 5 === 0) g.roomName = `rm_${i}`;
+        g.tap([F1, DOWN, ENTER, ESCAPE, X][(i * 7) % 5]);
+        assert.deepStrictEqual(g.readPad(), g.c.menu_open ? IDLE : HELD, `step ${i}`);
+    }
+});
+
+// Controller navigation. Slot 0 is XInput unless a test says otherwise.
+const { gp_face1: BTN_A, gp_face2: BTN_B, gp_face3: BTN_X, gp_start: START, gp_stickl: L3, gp_stickr: R3, gp_padu: PAD_UP, gp_padd: PAD_DOWN, gp_padl: PAD_LEFT, gp_padr: PAD_RIGHT } = GP;
+const H = GP.gp_axislh, V = GP.gp_axislv;
+const withPad = (g = start(), slot = 0) => { g.p = g.connect(slot); g.frame(); return g; };
+const frames = (g, n) => Array.from({ length: n }, () => { g.frame(); return g.blocked(); });
+const padHold = (g, buttons, n = 1) => { for (const b of buttons) g.p.down.add(b); return frames(g, n); };
+const padRelease = (g, buttons, n = 2) => { for (const b of buttons) g.p.down.delete(b); return frames(g, n); };
+const padTap = (g, ...buttons) => [...padHold(g, buttons), ...padRelease(g, buttons)];
+const tilt = (g, h, v, n = 1) => { g.p.axes[H] = h; g.p.axes[V] = v; return frames(g, n); };
+const push = (g, h, v) => { tilt(g, h, v, 3); tilt(g, 0, 0, 2); };
+// Every way to press a direction: the D-pad and the stick.
+const DIRECTIONS = { up: [PAD_UP, 0, -1], down: [PAD_DOWN, 0, 1], left: [PAD_LEFT, -1, 0], right: [PAD_RIGHT, 1, 0] };
+const ways = name => { const [b, h, v] = DIRECTIONS[name]; return [[`D-pad ${name}`, g => padTap(g, b), g => padHold(g, [b], 20)], [`stick ${name}`, g => push(g, h, v), g => tilt(g, h, v, 20)]]; };
+
+test('L3 + R3 toggles once however long it is held, in either order', () => {
+    for (const order of [[L3, R3], [R3, L3]]) for (const gap of [0, 1, 10]) {
+        const g = withPad();
+        for (const open of [true, false, true]) {
+            if (gap) { padHold(g, [order[0]], gap); assert.strictEqual(g.c.menu_open, !open, 'one click does nothing'); }
+            padHold(g, order, 30); assert.strictEqual(g.c.menu_open, open, `gap ${gap}`);
+            padRelease(g, [order[0]], 2); padHold(g, [order[0]], 2);
+            assert.strictEqual(g.c.menu_open, open, 'both must be released first');
+            padRelease(g, order);
+        }
+    }
+});
+
+test('using one stick normally never opens the menu', () => {
+    const g = withPad();
+    for (const b of [L3, R3, L3]) { tilt(g, 0.9, -0.9); padTap(g, b); }
+    padTap(g, BTN_A, BTN_B, START, PAD_UP);
+    assert.ok(!g.c.menu_open && !g.blocked());
+});
+
+test('a stick tilted by the L3 click does not move the menu', () => {
+    const g = withPad();
+    padHold(g, [L3, R3]); tilt(g, 0.2, 0.9, 3); assert.deepStrictEqual(state(g), [true, false, 0, 3]);
+    padRelease(g, [L3, R3]); assert.strictEqual(g.c.menu_index, 0, 'still tilted');
+    tilt(g, 0, 0); push(g, 0, 1); assert.strictEqual(g.c.menu_index, 1);
+});
+
+test('D-pad and stick move one row per press, wrap, and do not repeat', () => {
+    for (const [name, rows] of [['up', [2, 1, 0]], ['down', [1, 2, 0]]]) for (const [what, tap, hold] of ways(name)) {
+        const g = withPad(openMenu());
+        for (const row of rows) { tap(g); assert.strictEqual(g.c.menu_index, row, what); }
+        hold(g); assert.strictEqual(g.c.menu_index, rows[0], `held ${what}`);
+    }
+});
+
+test('A, D-pad right and stick right select once on every row', () => {
+    const all = [['A', g => padTap(g, BTN_A), g => padHold(g, [BTN_A], 20)], ...ways('right')];
+    for (const [what, tap, hold] of all) {
+        let g = withPad(openMenu(0)); hold(g); assert.strictEqual(g.global.mod_god_mode, true, what);
+        g = withPad(openMenu(0)); tap(g); tap(g); assert.strictEqual(g.global.mod_god_mode, false, what);
+        g = withPad(openMenu(1)); hold(g); assert.deepStrictEqual(state(g), [true, true, 0, 1], `${what} opens Game Info once`);
+        g = withPad(openMenu(1, true)); tap(g); assert.deepStrictEqual(state(g), [true, false, 1, 3], `${what} on BACK`);
+        g = withPad(openMenu(2)); tap(g); assert.ok(!g.c.menu_open, `${what} on CLOSE`);
+    }
+});
+
+test('B, D-pad left and stick left go back one level per press', () => {
+    const all = [['B', g => padTap(g, BTN_B), g => padHold(g, [BTN_B], 20)], ...ways('left')];
+    for (const [what, tap, hold] of all) {
+        let g = withPad(openMenu(1, true)); hold(g); assert.deepStrictEqual(state(g), [true, false, 1, 3], what);
+        g = withPad(openMenu(1, true)); tap(g); tap(g); assert.ok(!g.c.menu_open, what);
+        tap(g); assert.ok(!g.c.menu_open, `${what} never opens the menu`);
+    }
+});
+
+test('diagonals never select or go back', () => {
+    for (const side of [PAD_LEFT, PAD_RIGHT]) {
+        const g = withPad(openMenu()); padHold(g, [PAD_DOWN, side], 3); padRelease(g, [PAD_DOWN], 3);
+        assert.deepStrictEqual([...state(g), g.global.mod_god_mode], [true, false, 1, 3, false]);
+    }
+    const g = withPad(openMenu()); tilt(g, 0, 1, 2); tilt(g, 0.8, 0.8, 2); tilt(g, 1, 0, 3);
+    assert.deepStrictEqual(state(g), [true, false, 1, 3], 'rolling the stick to the right needs the centre first');
+});
+
+test('stick drift does nothing, wobble does not repeat, and a quick flick works', () => {
+    const g = withPad(openMenu());
+    for (const v of [0.1, -0.2, 0.5, -0.5, 0.3]) { tilt(g, v / 2, v); tilt(g, v, v / 2); }
+    assert.deepStrictEqual(state(g), [true, false, 0, 3]);
+    tilt(g, 0, 0); for (const v of [0.6, 0.45, 0.55, 0.35, 0.9]) tilt(g, 0, v);
+    assert.strictEqual(g.c.menu_index, 1, 'wobble');
+    tilt(g, 0, -1); assert.strictEqual(g.c.menu_index, 0, 'flick to the other side');
+});
+
+test('opening with a button or direction already held does nothing until it is pressed again', () => {
+    for (const b of [BTN_A, BTN_B, PAD_DOWN, PAD_LEFT, PAD_RIGHT]) {
+        const g = withPad(); padHold(g, [b], 3); tilt(g, 1, 0, 2); g.tap(F1); frames(g, 5);
+        assert.deepStrictEqual([...state(g), g.global.mod_god_mode], [true, false, 0, 3, false], `button ${b}`);
+    }
+});
+
+test('whatever closes the menu stays hidden until the frame after its release', () => {
+    const closers = [[0, [L3, R3]], [0, [BTN_B]], [0, [PAD_LEFT]], [2, [BTN_A]], [2, [PAD_RIGHT]]];
+    for (const [row, buttons] of closers) {
+        const g = withPad(openMenu(row));
+        assert.ok(padHold(g, buttons, 20).every(Boolean), `held ${buttons}`); assert.ok(!g.c.menu_open);
+        assert.deepStrictEqual(padRelease(g, buttons, 2), [true, false], `release ${buttons}`);
+        assert.ok(!padHold(g, [BTN_A], 1)[0], 'the next press reaches the game');
+    }
+    for (const [row, h] of [[0, -1], [2, 1]]) {
+        const g = withPad(openMenu(row));
+        assert.ok(tilt(g, h, 0, 10).every(Boolean)); assert.ok(!g.c.menu_open);
+        assert.ok(tilt(g, h * 0.1, 0)[0], 'not centred yet');
+        assert.deepStrictEqual(tilt(g, 0, 0, 2), [true, false]);
+    }
+});
+
+test('a button held since before the menu opened stays hidden when F1 closes it', () => {
+    for (const b of [BTN_A, BTN_B, BTN_X, START, PAD_UP, PAD_RIGHT]) {
+        const g = withPad(); padHold(g, [b], 3); assert.ok(!g.blocked());
+        g.tap(F1); g.tap(F1); assert.ok(!g.c.menu_open);
+        assert.ok(frames(g, 10).every(Boolean), `button ${b}`);
+        assert.deepStrictEqual(padRelease(g, [b], 2), [true, false]);
+    }
+});
+
+test('a stick held for walking works again as soon as F1 closes the menu', () => {
+    const g = withPad(); tilt(g, 0.1, -1, 3); g.tap(F1); frames(g, 5);
+    assert.ok(g.blocked()); assert.strictEqual(g.c.menu_index, 0);
+    g.kb.press(F1); g.frame(); assert.ok(!g.c.menu_open && !g.blocked());
+});
+
+test('keyboard and controller work together and count as one press', () => {
+    const g = withPad(openMenu());
+    g.kb.press(DOWN); g.p.down.add(PAD_DOWN); g.frame(); assert.strictEqual(g.c.menu_index, 1);
+    g.release([DOWN]); padRelease(g, [PAD_DOWN]);
+    g.tap(W); padTap(g, PAD_DOWN); assert.strictEqual(g.c.menu_index, 1);
+    g.tap(ENTER); padTap(g, BTN_B); assert.deepStrictEqual(state(g), [true, false, 1, 3]);
+    g.kb.press(F1); g.p.down.add(L3); g.p.down.add(R3); g.frame(); assert.ok(!g.c.menu_open, 'one toggle, not two');
+    g.release([F1]); padRelease(g, [L3, R3]); assert.ok(!g.blocked());
+    assert.deepStrictEqual(g.tap(ENTER), [ENTER, ENTER], 'the keyboard is back too');
+});
+
+test('disconnecting never leaves the controller blocked or the menu stuck', () => {
+    const g = withPad(openMenu()); padHold(g, [BTN_B], 2); assert.ok(!g.c.menu_open && g.blocked());
+    g.disconnect(0); assert.deepStrictEqual(frames(g, 2), [true, false]);
+
+    const open = withPad(openMenu()); padHold(open, [PAD_DOWN], 2); open.disconnect(0); frames(open, 3);
+    assert.deepStrictEqual(state(open), [true, false, 1, 3]);
+    open.tap(DOWN); open.tap(F1); assert.ok(!open.c.menu_open, 'the keyboard still works');
+});
+
+test('buttons held while reconnecting are ignored until they are pressed again', () => {
+    for (const buttons of [[BTN_A], [BTN_B], [PAD_DOWN], [PAD_LEFT], [L3, R3]]) for (const slot of [0, 1]) {
+        const g = withPad(openMenu()); g.disconnect(0); frames(g, 3);
+        g.p = g.connect(slot, ...buttons); g.p.axes[V] = 1; frames(g, 5);
+        assert.deepStrictEqual([...state(g), g.global.mod_god_mode], [true, false, 0, 3, false], `${buttons}`);
+        padRelease(g, buttons); tilt(g, 0, 0); padTap(g, PAD_DOWN); assert.strictEqual(g.c.menu_index, 1);
+    }
+});
+
+test('the menu follows the controller that the game uses', () => {
+    const g = withPad(openMenu()), first = g.p;
+    g.p = g.connect(1); g.frame();
+    first.down.add(PAD_DOWN); frames(g, 2); assert.strictEqual(g.c.menu_index, 0);
+    padTap(g, PAD_DOWN); assert.strictEqual(g.c.menu_index, 1);
+    first.down.clear(); g.disconnect(1); g.p = first; g.frame(); padTap(g, PAD_DOWN); assert.strictEqual(g.c.menu_index, 2);
+});
+
+test('DirectInput slots use the hat and the profile from scr_UT_GPprofile', () => {
+    const g = withPad(openMenu(), 4), hat = v => { g.p.hat = v; frames(g, 3); g.p.hat = 0; frames(g, 2); };
+    hat(4); assert.strictEqual(g.c.menu_index, 1);
+    padTap(g, BTN_A); assert.ok(!g.c.info_open, 'face1 is not used');
+    padTap(g, BTN_B); assert.ok(g.c.info_open, 'face2 selects');
+    padTap(g, BTN_X); assert.deepStrictEqual(state(g), [true, false, 1, 3], 'face3 goes back');
+    hat(1); assert.strictEqual(g.c.menu_index, 0);
+    hat(2); assert.ok(g.global.mod_god_mode); hat(6); assert.strictEqual(g.c.menu_index, 1, 'diagonal');
+    g.p.hat = 8; assert.ok(frames(g, 5).every(Boolean)); assert.ok(!g.c.menu_open);
+    g.p.hat = -1; assert.deepStrictEqual(frames(g, 2), [true, false]);
+});
+
+test('input held while a note or the pause screen closes does not act on the open menu', () => {
+    for (const buttons of [[BTN_A], [BTN_B], [PAD_RIGHT], [PAD_LEFT], [L3, R3]]) {
+        const g = withPad(openMenu());
+        g.deactivated = true; assert.ok(frames(g, 20).every(b => !b), 'the note gets the controller');
+        g.p.axes[H] = -1; padHold(g, buttons, 2);
+        g.deactivated = false; assert.ok(frames(g, 5).every(Boolean));
+        assert.deepStrictEqual([...state(g), g.global.mod_god_mode], [true, false, 0, 3, false], `${buttons}`);
+    }
 });

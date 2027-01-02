@@ -15,14 +15,16 @@ God Mode is off each time the game starts. The mod has no code that writes saves
 
 ## Controls
 
-| Key | Action |
-| --- | --- |
-| F1 | Open or close the menu |
-| W / S or Up / Down | Move the cross |
-| D, Right, Enter or Space | Select |
-| A, Left, Escape or Backspace | Go back, or close the main menu |
+| Keyboard | Controller | Action |
+| --- | --- | --- |
+| F1 | L3 + R3 (click both sticks) | Open or close the menu |
+| W / S or Up / Down | D-pad or left stick up / down | Move the cross |
+| D, Right, Enter or Space | A, or D-pad or left stick right | Select |
+| A, Left, Escape or Backspace | B, or D-pad or left stick left | Go back, or close the main menu |
 
-The menu hides the keyboard from the game while it is open, but the game is not paused.
+The menu hides the keyboard and controller from the game while it is open, but the game is not paused. After you close it, the game ignores the controller until you let go of its buttons.
+
+Button names are for Xbox (XInput) controllers. Others use the same buttons as the game's own select and back, but have not been tested. If several controllers are connected, the menu uses the same one as the game.
 
 ## Requirements
 
@@ -56,8 +58,7 @@ This puts the original `data.win` back. If the script reports a problem, use **P
 
 - God Mode only works where the game checks its invincibility setting, so some deaths may still happen. Scenes that need the player to be caught may not continue until it is turned off.
 - The menu cannot be opened while the game is paused or a note is open.
-- Controllers cannot use the menu, and still control the game while it is open.
-- Some skippable scenes may still react to Enter while the menu is open.
+- Some skippable scenes may still react to Enter, or to the controller's back button, in the moment the menu opens or closes.
 - A game update can remove the mod or make it incompatible.
 
 ## Licence and credits
