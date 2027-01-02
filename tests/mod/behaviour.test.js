@@ -1,5 +1,6 @@
 // Run the actual GML with mock GameMaker functions.
-// We only translate mod and exit to JavaScript. This tests logic, not the engine.
+// We only translate mod, exit and with (all) to JavaScript. This tests logic, not
+// the engine.
 // Run with: node --test tests/mod/behaviour.test.js
 const test = require('node:test');
 const assert = require('node:assert');
@@ -8,6 +9,8 @@ const path = require('node:path');
 
 const SRC = path.join(__dirname, '..', '..', 'src', 'obj_mod_debug');
 const GATE = path.join(__dirname, '..', '..', 'src', 'scripts', 'mod_gamepad_gate.gml');
+const FREEZE = path.join(__dirname, '..', '..', 'src', 'scripts', 'mod_freeze.gml');
+const PICTURE = path.join(__dirname, '..', '..', 'src', 'scripts', 'mod_picture.gml');
 const PLAYERS = ['obj_CH1_john', 'obj_CH2_john', 'obj_CH2P_john', 'obj_john', 'obj_survivalJohn'];
 const F1 = 112, UP = 38, DOWN = 40, ENTER = 13, SPACE = 32, ESCAPE = 27, BACKSPACE = 8, LEFT = 37, RIGHT = 39;
 const [W, A, S, D, X] = [...'WASDX'].map(letter => letter.charCodeAt(0));
@@ -19,12 +22,21 @@ const GATED = ['gamepad_button_check', 'gamepad_button_check_pressed', 'gamepad_
 // Real values: 32769-32771, 32778 and 32781-32786 are the numbers in the game's own code.
 const GP = { gp_face1: 32769, gp_face2: 32770, gp_face3: 32771, gp_start: 32778, gp_stickl: 32779, gp_stickr: 32780, gp_padu: 32781, gp_padd: 32782, gp_padl: 32783, gp_padr: 32784, gp_axislh: 32785, gp_axislv: 32786 };
 
+// Every button that FAITH reads.
+const PAD_BUTTONS = [GP.gp_face1, GP.gp_face2, GP.gp_face3, GP.gp_start, GP.gp_padu, GP.gp_padd, GP.gp_padl, GP.gp_padr];
+
+// Objects that keep running during a freeze. Only the effects have a parent.
+const KEPT = ['obj_debugBoi', 'obj_scanlines', 'obj_scanlinesWhite', 'obj_MOCK_customBG'];
+const PARENTS = { obj_chromAb: 'obj_SCREENEFFECT', obj_virtualboi: 'obj_SCREENEFFECT', obj_SURV_peekaboo1: 'obj_SURV_nme' };
+
 // Recreate the keyboard handling found in FAITH.exe.
 // io_clear() wipes both the raw and per-frame state, so a repeat key message
 // can look like a new press.
 class Keyboard {
     constructor() { this.physical = new Set(); this.clears = 0; this.io_clear(); this.clears = 0; }
     io_clear() { this.raw = { down: new Set(), pressed: new Set(), released: new Set() }; this.seen = this.raw; this.clears++; }
+    // keyboard_clear() forgets one key, in both states.
+    clear(key) { for (const state of [this.raw, this.seen]) for (const set of Object.values(state)) set.delete(key); }
     message(key) { if (!this.raw.down.has(key)) this.raw.pressed.add(key); this.raw.down.add(key); }
     press(key) { this.physical.add(key); this.message(key); }
     release(key) { this.physical.delete(key); this.raw.down.delete(key); this.raw.released.add(key); }
@@ -40,11 +52,18 @@ class Game {
     constructor() {
         this.kb = new Keyboard(); this.global = {}; this.controllers = []; this.calls = [];
         this.pads = {}; this.time = 0; this.global.GPSLOT = -1;
+        this.instances = []; this.nextId = 100000; this.changes = []; this.rumble = [];
+        // The manual says activation changes wait for the end of the event, but
+        // GameMaker's HTML5 source makes them at once. The tests can use either.
+        this.deferred = false;
+        // Surfaces and buffers hold a description of the picture instead of pixels.
+        this.surfaces = new Map(); this.buffers = new Map(); this.nextSurface = 0; this.nextBuffer = 0;
+        this.target = null; this.blend = true; this.layers = []; this.screen = null; this.ticks = 0;
         this.gui = [1920, 1080]; this.roomName = 'rm_TEST_ROOM';
         this.draw = { font: 7, color: 123, alpha: 0.5, halign: 1, valign: 2 };
         const game = this, kb = this.kb, draw = this.draw;
         const env = this.env = {
-            global: this.global, obj_mod_debug: 'controller', noone: -4, room: 1, room_speed: 15,
+            global: this.global, obj_mod_debug: 'controller', obj_SCREENEFFECT: 'obj_SCREENEFFECT', obj_CH2_chromAb: 'obj_CH2_chromAb', rm_CH2P_faith2Title: 603, noone: -4, room: 1, room_speed: 15,
             vk_f1: F1, vk_up: UP, vk_down: DOWN, vk_enter: ENTER, vk_space: SPACE,
             vk_escape: ESCAPE, vk_backspace: BACKSPACE, vk_left: LEFT, vk_right: RIGHT, ord: s => s.codePointAt(0),
             fnt_JP: 2, fa_left: 0, fa_top: 0, c_black: 0, c_maroon: 128, c_red: 255, c_lime: 65280, c_aqua: 16776960, c_yellow: 65535, c_white: 16777215, c_gray: 8421504,
@@ -54,10 +73,39 @@ class Game {
             keyboard_check_direct: k => kb.physical.has(k),
             keyboard_check_pressed: k => kb.seen.pressed.has(k),
             keyboard_check_released: k => kb.seen.released.has(k),
-            io_clear: () => kb.io_clear(),
+            io_clear: () => kb.io_clear(), keyboard_clear: key => kb.clear(key),
             // Both functions ignore deactivated instances, as GameMaker does.
-            instance_find: (o, n) => o === 'controller' ? (game.active()[n]?.id ?? -4) : (o.instance ?? -4),
-            instance_exists: o => o === 'controller' ? game.active().length > 0 : o.instance != null,
+            instance_find: (o, n) => o === 'controller' ? (game.active()[n]?.id ?? -4) : typeof o === 'string' ? (game.instances.filter(i => i.active && (i.object_index === o || PARENTS[i.object_index] === o))[n] ?? -4) : (o.found() ?? -4),
+            instance_exists: o => o === 'controller' ? game.active().length > 0 : o.found() != null,
+            everyone: () => [...game.active(), ...game.instances.filter(i => i.active)],
+            object_is_ancestor: (o, parent) => PARENTS[o] === parent,
+            instance_deactivate_object: id => game.change(id, false),
+            instance_activate_object: id => game.change(id, true),
+            gamepad_set_vibration: (...a) => game.rumble.push(a),
+            variable_instance_exists: (i, name) => name in i,
+            surface_exists: id => game.surfaces.has(id),
+            surface_get_width: id => game.surface(id).w, surface_get_height: id => game.surface(id).h,
+            surface_create: (w, h) => { game.surfaces.set(++game.nextSurface, { w, h, image: 'garbage' }); return game.nextSurface; },
+            surface_free: id => { game.surface(id); game.surfaces.delete(id); },
+            surface_copy: (to, x, y, from) => { assert.deepStrictEqual([x, y, game.target], [0, 0, null]); 
+                // In FAITH.exe this draws with blending set from the target's ID, so it
+                // only replaces the pixels if that ID is 0.
+                const a = game.surface(to), b = game.surface(from);
+                a.image = to === 0 ? b.image : `${b.image} blended over ${a.image}`; },
+            surface_set_target: id => { assert.strictEqual(game.target, null); game.target = game.surface(id); },
+            surface_reset_target: () => { assert.ok(game.target); game.target = null; },
+            draw_surface_stretched_ext: (from, x, y, w, h, colour, alpha) => {
+                assert.deepStrictEqual([x, y, w, h, colour, alpha], [0, 0, game.target.w, game.target.h, 16777215, 1]);
+                game.target.image = game.blend ? `${game.surface(from).image} blended over ${game.target.image}` : game.surface(from).image;
+            },
+            gpu_get_blendenable: () => game.blend, gpu_set_blendenable: on => { game.blend = on; },
+            buffer_fixed: 0, buffer_create: size => { game.buffers.set(game.nextBuffer, { size }); return game.nextBuffer++; },
+            buffer_delete: id => { game.buffer(id); game.buffers.delete(id); },
+            buffer_get_surface: (b, s, offset) => { const from = game.surface(s); assert.deepStrictEqual([game.buffer(b).size, offset], [from.w * from.h * 4, 0]); game.buffer(b).image = from.image; },
+            buffer_set_surface: (b, s, offset) => { const to = game.surface(s); assert.deepStrictEqual([game.buffer(b).size, offset], [to.w * to.h * 4, 0]); to.image = game.buffer(b).image; },
+            layer_get_all: () => game.layers.map(l => l.id), layer_exists: id => game.layers.some(l => l.id === id),
+            layer_get_hspeed: id => game.layer(id).h, layer_get_vspeed: id => game.layer(id).v,
+            layer_hspeed: (id, v) => { game.layer(id).h = v; }, layer_vspeed: (id, v) => { game.layer(id).v = v; },
             instance_destroy: () => { game.controllers = game.controllers.filter(c => c !== game.current); },
             room_get_name: () => game.roomName, object_get_name: o => o,
             display_get_gui_width: () => game.gui[0], display_get_gui_height: () => game.gui[1], string_width: s => s.length * 27,
@@ -71,9 +119,11 @@ class Game {
         // Mirror GML with (object): only write to a player if one exists.
         for (const name of PLAYERS) env[name] = {
             instance: null,
-            get debugInvincible() { return this.instance?.debugInvincible; },
-            set debugInvincible(v) { if (this.instance) this.instance.debugInvincible = v; },
+            found() { return this.instance?.active ? this.instance : null; },
+            get debugInvincible() { return this.found()?.debugInvincible; },
+            set debugInvincible(v) { if (this.found()) this.found().debugInvincible = v; },
         };
+        for (const name of KEPT) env[name] = name;
         // The real gamepad functions. They record their arguments and return game.pad.
         // Calls from the menu read the simulated controllers in game.pads instead.
         this.pad = {}; this.padCalls = []; this.fromGate = false;
@@ -94,8 +144,30 @@ class Game {
         const gate = fs.readFileSync(GATE, 'utf8');
         const names = [...gate.matchAll(/^function (\w+)/gm)].map(m => m[1]);
         this.gate = new Function('env', `with (env) { ${gate}; return { ${names} }; }`)(env);
+        // The freeze functions use the variables of the menu that calls them.
+        const caller = new Proxy({}, {
+            has: (t, k) => typeof k === 'string' && k in (game.current ?? {}),
+            get: (t, k) => k === Symbol.unscopables ? undefined : game.current[k],
+            set: (t, k, v) => { game.current[k] = v; return true; },
+        });
+        const freeze = [FREEZE, PICTURE].map(f => fs.readFileSync(f, 'utf8')).join('\n').replace(/\bwith \(all\)/g, 'for (const one of everyone()) with (one)');
+        Object.assign(env, new Function('env', 'caller', `with (env) { with (caller) { ${freeze}; return { mod_freeze_game, mod_unfreeze_game, mod_take_picture, mod_show_picture, mod_drop_picture }; } }`)(env, caller));
         this.events = {};
-        for (const e of ['Create_0', 'Step_0', 'Step_1', 'Draw_64']) this.events[e] = this.compile(e);
+        for (const e of ['Create_0', 'Step_0', 'Step_1', 'Draw_64', 'Draw_77', 'CleanUp_0', 'Other_5']) this.events[e] = this.compile(e);
+    }
+    surface(id) { assert.ok(this.surfaces.has(id), `surface ${id} exists`); return this.surfaces.get(id); }
+    buffer(id) { assert.ok(this.buffers.has(id), `buffer ${id} exists`); return this.buffers.get(id); }
+    layer(id) { const l = this.layers.find(one => one.id === id); assert.ok(l, `layer ${id} exists`); return l; }
+    // Draw in the order found in FAITH.exe: the room goes to application_surface,
+    // then Post Draw runs, and only then does the surface reach the window.
+    drawFrame() {
+        if (!this.surfaces.has(this.env.application_surface)) this.env.application_surface = this.env.surface_create(1920, 1080);
+        const shown = this.instances.filter(i => i.active).map(i => [i.object_index, i.id, i.steps]);
+        const surface = this.surface(this.env.application_surface);
+        surface.image = JSON.stringify([this.env.room, shown, this.layers.map(l => [l.x, l.y])]);
+        for (const c of [...this.active()]) this.events.Draw_77(c);
+        const effect = this.instances.find(i => i.active && 'redChannelOffset' in i);
+        this.screen = JSON.stringify([surface.image, effect?.redChannelOffset]);
     }
     compile(event) {
         const gml = fs.readFileSync(path.join(SRC, event + '.gml'), 'utf8');
@@ -109,7 +181,28 @@ class Game {
                 has: (t, k) => typeof k === 'string' && !locals.has(k) && !(k in this.env) && k !== 'undefined',
                 get: (t, k) => { if (k === Symbol.unscopables) return undefined; if (!(k in t)) throw new ReferenceError(`${event}: ${String(k)} is not set`); return t[k]; },
             }));
+            this.applyChanges();
         };
+    }
+    change(id, active) {
+        this.changes.push([id, active]);
+        if (!this.deferred) this.applyChanges();
+    }
+    applyChanges() {
+        for (const [id, active] of this.changes.splice(0)) for (const i of this.instances) if (i.id === id) i.active = active;
+    }
+    // Add a game instance. Its counter goes up every Step that it is active.
+    spawn(name, more = {}) {
+        const i = { id: this.nextId++, object_index: name, active: true, persistent: false, steps: 0, ...more };
+        this.instances.push(i); return i;
+    }
+    // Change room like GameMaker: Room End first, then only active persistent
+    // instances are carried over.
+    changeRoom(room, arrive = () => {}) {
+        for (const c of [...this.active()]) this.events.Other_5(c);
+        this.instances = this.instances.filter(i => i.persistent && i.active);
+        for (const name of PLAYERS) if (!this.instances.includes(this.env[name].instance)) this.env[name].instance = null;
+        this.layers = []; this.env.room = room; arrive();
     }
     active() { return this.deactivated ? [] : this.controllers; }
     // Read the controller the way the game does, through the redirected calls.
@@ -121,19 +214,30 @@ class Game {
     connect(slot, ...down) { this.pads[slot] = { down: new Set(down), before: new Set(), axes: {}, hat: 0 }; this.pickSlot(); return this.pads[slot]; }
     disconnect(slot) { delete this.pads[slot]; this.pickSlot(); }
     pickSlot() { const all = Object.keys(this.pads).map(Number); this.global.GPSLOT = all.length ? String(Math.max(...all)) : -1; }
-    blocked() { return this.gate.mod_gamepad_blocked(); }
-    createController(id) { const c = { id, depth: 0 }; this.controllers.push(c); this.events.Create_0(c); return c; }
-    createPlayer(name) { return this.env[name].instance = { debugInvincible: 0, x: 100.5, y: 200, object_index: name }; }
+    // True if the last frame hid anything that the controller was doing.
+    blocked() { return this.gate.mod_gamepad_blocked() || this.padHidden; }
+    hidesPad() {
+        const slot = Number(this.global.GPSLOT); if (!(slot in this.pads)) return false;
+        const calls = [...PAD_BUTTONS.flatMap(b => GATED.slice(0, 3).map(name => [name, b])), ['gamepad_axis_value', GP.gp_axislh], ['gamepad_axis_value', GP.gp_axislv], ['gamepad_hat_value', 0]];
+        return calls.some(([name, code]) => this.gate['mod_' + name](slot, code) !== this.env[name](slot, code));
+    }
+    createController(id) { const c = { id, depth: 0, object_index: 'controller' }; this.controllers.push(c); this.events.Create_0(c); return c; }
+    createPlayer(name) { return this.env[name].instance = this.spawn(name, { debugInvincible: 0, x: 100.5, y: 200, persistent: true }); }
     // Return the input left for the game after Begin Step.
     frame(duringStep = () => {}) {
         for (const k of this.kb.physical) if (!this.kb.raw.pressed.has(k)) this.kb.message(k); // Simulate key repeat
         this.kb.latch();
         this.time += 67;
         for (const c of [...this.active()]) this.events.Step_1(c);
-        const visible = this.kb.visible();
+        // Nothing that reads the keyboard runs during a freeze.
+        const visible = this.c?.frozen && this.active().length ? [] : this.kb.visible();
+        this.padHidden = this.hidesPad();
         duringStep();
+        for (const i of this.instances) if (i.active) { i.steps++; i.onStep?.(this); }
         for (const c of [...this.active()]) this.events.Step_0(c);
         for (const p of Object.values(this.pads)) p.before = new Set(p.down);
+        for (const l of this.layers) { l.x += l.h; l.y += l.v; }
+        this.drawFrame();
         return visible;
     }
     render() { this.calls = []; this.events.Draw_64(this.c); return this.calls; }
@@ -142,7 +246,7 @@ class Game {
     // Press the given keys together for one frame, then release them.
     tap(...keys) { return [...this.hold(keys, 1), ...this.release(keys)]; }
 }
-const start = () => { const g = new Game(); g.c = g.createController(1); return g; };
+const start = () => { const g = new Game(); g.c = g.createController(1); g.drawFrame(); return g; };
 
 test('menu and God Mode are off by default, and the keyboard is left alone', () => {
     const g = start(), john = g.createPlayer('obj_john');
@@ -312,16 +416,16 @@ test('a movement key held while the menu opens and closes does not move the cros
     const g = start();
     assert.deepStrictEqual(g.hold([W], 2), [W, W]);
     assert.deepStrictEqual(g.tap(F1), []); assert.strictEqual(g.c.menu_index, 0);
-    assert.deepStrictEqual([...g.tap(ESCAPE), ...g.hold([], 10)], [], 'hidden until W is released too');
-    assert.ok(!g.c.menu_open);
-    assert.deepStrictEqual(g.release([W]), []); assert.deepStrictEqual(g.tap(W), [W, W]);
+    const seen = g.tap(ESCAPE); assert.ok(!g.c.menu_open);
+    assert.ok(seen.length === 3 && seen.every(k => k === W), 'John walks on at once, and Escape stays hidden');
+    assert.deepStrictEqual(g.release([W]), [W]); assert.deepStrictEqual(g.tap(W), [W, W]);
 });
 
 test('God Mode covers every player type and turns off again', () => {
     for (const name of PLAYERS) {
         const g = start(), john = g.createPlayer(name);
-        g.tap(F1); g.tap(ENTER); assert.ok(john.debugInvincible, name);
-        g.tap(SPACE); assert.ok(!john.debugInvincible, name);
+        g.tap(F1); g.tap(ENTER); g.tap(F1); assert.ok(john.debugInvincible, name);
+        g.tap(F1); g.tap(SPACE); g.tap(F1); assert.ok(!john.debugInvincible, name);
     }
 });
 
@@ -388,7 +492,7 @@ test('each menu shows its own content with white labels and coloured values', ()
     assert.strictEqual(color('GOD MODE'), 16777215); assert.strictEqual(color('ROOM'), undefined);
     g.tap(DOWN); g.tap(ENTER);
     assert.strictEqual(g.render().filter(c => c.text === 'NONE').length, 2);
-    g.createPlayer('obj_john');
+    g.tap(F1); g.createPlayer('obj_john'); g.tap(F1); g.tap(DOWN); g.tap(ENTER);
     for (const value of ['rm_TEST_ROOM', 'obj_john', '100.5, 200', '15 FPS']) assert.strictEqual(color(value), 16776960, value);
     assert.strictEqual(color('ROOM'), 16777215); assert.strictEqual(color('GOD MODE'), undefined);
     g.frame(); assert.strictEqual(g.c.depth, -1000000);
@@ -562,7 +666,7 @@ test('opening with a button or direction already held does nothing until it is p
 });
 
 test('whatever closes the menu stays hidden until the frame after its release', () => {
-    const closers = [[0, [L3, R3]], [0, [BTN_B]], [0, [PAD_LEFT]], [2, [BTN_A]], [2, [PAD_RIGHT]]];
+    const closers = [[0, [BTN_B]], [0, [PAD_LEFT]], [2, [BTN_A]], [2, [PAD_RIGHT]]];
     for (const [row, buttons] of closers) {
         const g = withPad(openMenu(row));
         assert.ok(padHold(g, buttons, 20).every(Boolean), `held ${buttons}`); assert.ok(!g.c.menu_open);
@@ -573,12 +677,12 @@ test('whatever closes the menu stays hidden until the frame after its release', 
         const g = withPad(openMenu(row));
         assert.ok(tilt(g, h, 0, 10).every(Boolean)); assert.ok(!g.c.menu_open);
         assert.ok(tilt(g, h * 0.1, 0)[0], 'not centred yet');
-        assert.deepStrictEqual(tilt(g, 0, 0, 2), [true, false]);
+        assert.ok(!tilt(g, 0, 0)[0], 'centred');
     }
 });
 
 test('a button held since before the menu opened stays hidden when F1 closes it', () => {
-    for (const b of [BTN_A, BTN_B, BTN_X, START, PAD_UP, PAD_RIGHT]) {
+    for (const b of [BTN_A, BTN_B, BTN_X, START]) {
         const g = withPad(); padHold(g, [b], 3); assert.ok(!g.blocked());
         g.tap(F1); g.tap(F1); assert.ok(!g.c.menu_open);
         assert.ok(frames(g, 10).every(Boolean), `button ${b}`);
@@ -605,7 +709,7 @@ test('keyboard and controller work together and count as one press', () => {
 
 test('disconnecting never leaves the controller blocked or the menu stuck', () => {
     const g = withPad(openMenu()); padHold(g, [BTN_B], 2); assert.ok(!g.c.menu_open && g.blocked());
-    g.disconnect(0); assert.deepStrictEqual(frames(g, 2), [true, false]);
+    g.disconnect(0); frames(g, 2); g.p = g.connect(0, BTN_B); assert.ok(!frames(g, 1)[0], 'nothing is left hidden');
 
     const open = withPad(openMenu()); padHold(open, [PAD_DOWN], 2); open.disconnect(0); frames(open, 3);
     assert.deepStrictEqual(state(open), [true, false, 1, 3]);
@@ -648,5 +752,311 @@ test('input held while a note or the pause screen closes does not act on the ope
         g.p.axes[H] = -1; padHold(g, buttons, 2);
         g.deactivated = false; assert.ok(frames(g, 5).every(Boolean));
         assert.deepStrictEqual([...state(g), g.global.mod_god_mode], [true, false, 0, 3, false], `${buttons}`);
+    }
+});
+
+// Controls after closing. These used to wait until every input was released, so a
+// new one pressed too early was ignored for as long as it was held.
+const WALK_KEYS = [W, A, S, D, UP, DOWN, LEFT, RIGHT], WALK_PADS = [PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT];
+
+test('a walking key works at once, even if it overlaps the key that closed the menu', () => {
+    for (const [row, closers] of [[0, [F1, ...BACK_KEYS]], [2, SELECT_KEYS]]) for (const closer of closers) for (const walk of WALK_KEYS) {
+        if (walk === closer) continue;
+        for (const overlap of [-1, 0, 1, 3]) { // Frames between the new press and the release
+            const g = openMenu(row), name = `closer ${closer} walk ${walk} overlap ${overlap}`;
+            g.kb.press(closer); g.frame(); assert.ok(!g.c.menu_open, name);
+            if (overlap < 0) { g.kb.release(closer); g.frame(); }
+            g.kb.press(walk);
+            for (let i = 0; i < 10; i++) { if (i === overlap) g.kb.release(closer); assert.deepStrictEqual(g.frame(), [walk], name); }
+        }
+    }
+});
+
+test('a walking key held since before closing works in the closing frame', () => {
+    for (const walk of WALK_KEYS) for (const before of [true, false]) {
+        const g = start(); if (before) g.hold([walk], 2);
+        g.tap(F1); if (!before) g.hold([UP, DOWN, W, S].includes(walk) ? [walk] : [], 2);
+        if (!g.kb.physical.has(walk)) continue;
+        g.kb.press(F1); assert.deepStrictEqual(g.frame(), [walk]); assert.ok(!g.c.menu_open);
+        g.kb.release(F1); for (let i = 0; i < 5; i++) assert.deepStrictEqual(g.frame(), [walk]);
+    }
+});
+
+test('a walking key pressed in the same frame as the closing key still works', () => {
+    for (const closer of [F1, ESCAPE, BACKSPACE]) for (const walk of WALK_KEYS) {
+        const g = openMenu(); g.kb.press(closer); g.kb.press(walk);
+        for (let i = 0; i < 5; i++) assert.deepStrictEqual(g.frame(), [walk]); assert.ok(!g.c.menu_open);
+    }
+});
+
+test('action keys held while closing stay hidden, but only until each is released', () => {
+    for (const key of [ENTER, SPACE, ESCAPE, BACKSPACE]) {
+        const g = start(); g.hold([key], 2); g.tap(F1);
+        assert.deepStrictEqual([...g.tap(F1), ...g.hold([], 5)], [], `key ${key}`);
+        g.kb.press(W); assert.deepStrictEqual(g.frame(), [W]);
+        g.kb.release(key); assert.deepStrictEqual(g.frame(), [W], 'the release is hidden too');
+        g.kb.press(key); assert.deepStrictEqual(g.frame().sort(), [key, W].sort(), 'the next press reaches the game');
+    }
+});
+
+test('the key that closed the menu can be used again right after its release', () => {
+    for (const key of BACK_KEYS) {
+        const g = openMenu(); g.hold([key], 3); assert.ok(!g.c.menu_open);
+        g.kb.release(key); assert.deepStrictEqual(g.frame(), []);
+        g.kb.press(key); assert.deepStrictEqual(g.frame(), [key], `key ${key}`);
+    }
+});
+
+// What John reads from the controller, through the wrappers.
+const walks = (g, name) => {
+    const [b, h, v] = DIRECTIONS[name], slot = 0; let seen;
+    g.frame(() => { seen = g.gate.mod_gamepad_button_check(slot, b) || (h ? g.gate.mod_gamepad_axis_value(slot, H) * h > 0 : g.gate.mod_gamepad_axis_value(slot, V) * v > 0); });
+    return seen;
+};
+
+test('the D-pad and stick work at once, even while the closing button is held', () => {
+    for (const [row, closer] of [[0, [BTN_B]], [0, [L3, R3]], [2, [BTN_A]]]) for (const name of Object.keys(DIRECTIONS)) for (const stick of [false, true]) for (const early of [false, true]) {
+        const g = withPad(openMenu(row)), [b, h, v] = DIRECTIONS[name], what = `${closer} ${name} stick=${stick} early=${early}`;
+        const walk = () => { if (stick) { g.p.axes[H] = h; g.p.axes[V] = v; } else g.p.down.add(b); };
+        for (const c of closer) g.p.down.add(c);
+        if (early && row === 2 && v) continue; // Moves the cross off CLOSE, so the menu stays open
+        if (early) walk(); // In the same frame as the button
+        g.frame(); assert.ok(!g.c.menu_open, what); walk();
+        for (let i = 0; i < 10; i++) { assert.ok(walks(g, name), what); if (i === 3) for (const c of closer) g.p.down.delete(c); }
+    }
+});
+
+test('a direction that closed the menu is hidden until released, and the others work', () => {
+    let g = withPad(openMenu()); padHold(g, [PAD_LEFT]); assert.ok(!g.c.menu_open && !walks(g, 'left'));
+    g.p.down.add(PAD_UP); assert.ok(walks(g, 'up') && !walks(g, 'left'));
+    g.p.down.delete(PAD_LEFT); g.frame(); g.p.down.add(PAD_LEFT); assert.ok(walks(g, 'left'));
+
+    g = withPad(openMenu()); tilt(g, -1, 0, 3); assert.ok(!g.c.menu_open && !walks(g, 'left'));
+    tilt(g, 0, -1); assert.ok(walks(g, 'up'), 'rolled to another direction');
+    g = withPad(openMenu()); tilt(g, -1, 0); tilt(g, -0.1, 0); assert.ok(g.blocked()); tilt(g, -1, 0); assert.ok(walks(g, 'left'), 'pushed again without reaching the centre');
+});
+
+test('a stick that moved the menu does not have to return to the centre', () => {
+    const g = withPad(openMenu()); tilt(g, 0, 1); tilt(g, 0, 0.1); g.tap(F1); assert.ok(!g.c.menu_open && !g.blocked());
+    tilt(g, 0, 1); assert.ok(walks(g, 'down'));
+});
+
+// Selective freeze. Every test runs with both possible activation timings.
+const bothTimings = (name, body) => {
+    for (const deferred of [false, true]) test(`${name} (${deferred ? 'end of event' : 'immediate'})`, () => {
+        const g = start(); g.deferred = deferred; body(g);
+    });
+};
+// A scene with John, enemies, and things a cutscene switched off before the menu opened.
+const scene = g => {
+    const s = { john: g.createPlayer('obj_john'), enemy: g.spawn('obj_SURV_peekaboo1'), wall: g.spawn('obj_COLL'), twin: g.spawn('obj_COLL') };
+    s.heldTwin = g.spawn('obj_COLL', { active: false }); s.heldPause = g.spawn('obj_pauseHANDLER', { active: false });
+    s.kept = [...KEPT, 'obj_chromAb', 'obj_virtualboi'].map(name => g.spawn(name, { persistent: true }));
+    return s;
+};
+const activeIds = g => g.instances.filter(i => i.active).map(i => i.id);
+
+bothTimings('opening the menu stops the game before its Step and closing restarts it', g => {
+    const s = scene(g); g.frame();
+    const before = [s.john, s.enemy, s.wall].map(i => i.steps);
+    g.tap(F1); g.tap(DOWN); for (let i = 0; i < 20; i++) g.frame();
+    assert.deepStrictEqual([s.john, s.enemy, s.wall].map(i => i.steps), before, 'no Step ran, not even in the opening frame');
+    g.kb.press(F1); g.frame();
+    assert.deepStrictEqual([s.john, s.enemy, s.wall].map(i => i.steps), before.map(n => n + 1), 'running again in the closing frame');
+});
+
+bothTimings('the menu, obj_debugBoi and the screen effects keep running', g => {
+    const s = scene(g); g.tap(F1);
+    const before = s.kept.map(i => i.steps); g.frame();
+    assert.deepStrictEqual(s.kept.map(i => i.steps), before.map(n => n + 1));
+    assert.deepStrictEqual(activeIds(g), s.kept.map(i => i.id));
+    g.tap(DOWN); assert.strictEqual(g.c.menu_index, 1);
+});
+
+bothTimings('obj_CH2_chromAb keeps drawing, except in the room where its Step would crash', g => {
+    const effect = g.spawn('obj_CH2_chromAb'); g.tap(F1); assert.ok(effect.active); g.tap(F1);
+    g.env.room = 603; g.frame(); g.tap(F1); assert.ok(!effect.active); g.tap(F1); assert.ok(effect.active);
+});
+
+bothTimings('closing restores exactly the instances that were active, even between twins', g => {
+    const s = scene(g), before = activeIds(g);
+    for (let i = 0; i < 5; i++) {
+        g.tap(F1); assert.ok(!s.wall.active && !s.twin.active && !s.john.active);
+        g.tap(F1); assert.deepStrictEqual(activeIds(g), before);
+        assert.ok(!s.heldTwin.active && !s.heldPause.active, 'the cutscene still holds these');
+    }
+});
+
+bothTimings('every way of closing the menu unfreezes the game', g => {
+    const s = scene(g); withPad(g);
+    const closers = [() => g.tap(F1), ...BACK_KEYS.map(k => () => g.tap(k)), () => { g.tap(UP); g.tap(ENTER); }, () => padTap(g, L3, R3), () => padTap(g, BTN_B), () => push(g, -1, 0)];
+    for (const close of closers) {
+        g.tap(F1); assert.ok(g.c.menu_open && !s.john.active);
+        close(); assert.ok(!g.c.menu_open && s.john.active && !g.c.frozen, String(close));
+    }
+});
+
+bothTimings('opening with the controller freezes, and Game Info and God Mode still work', g => {
+    const s = scene(g); withPad(g); padTap(g, L3, R3); assert.ok(!s.john.active);
+    padTap(g, BTN_A); assert.ok(g.global.mod_god_mode && !s.john.debugInvincible, 'John is frozen');
+    padTap(g, PAD_DOWN); padTap(g, BTN_A);
+    const texts = g.render().map(c => c.text);
+    for (const value of ['obj_john', '100.5, 200', '15 FPS']) assert.ok(texts.includes(value), value);
+    padTap(g, L3, R3); assert.ok(s.john.active && s.john.debugInvincible);
+});
+
+bothTimings('calling either function twice changes nothing', g => {
+    const s = scene(g); g.tap(F1);
+    const ids = [...g.c.frozen_ids]; g.env.room_speed = 99;
+    const late = g.spawn('obj_COLL'); g.current = g.c;
+    g.env.mod_freeze_game(); g.applyChanges();
+    assert.deepStrictEqual(g.c.frozen_ids, ids, 'the first list is kept'); assert.ok(late.active); assert.strictEqual(g.c.frozen_speed, 15);
+    g.env.mod_unfreeze_game(); g.applyChanges(); assert.ok(s.john.active && g.env.room_speed === 15);
+    s.enemy.active = false; g.env.room_speed = 30;
+    g.env.mod_unfreeze_game(); g.applyChanges();
+    assert.ok(!s.enemy.active, 'the old list is gone'); assert.strictEqual(g.env.room_speed, 30);
+});
+
+bothTimings('room_speed comes back after obj_debugBoi changes it', g => {
+    const john = g.createPlayer('obj_survivalJohn');
+    // obj_debugBoi leaves the speed alone in Survival, and otherwise sets 15.
+    g.spawn('obj_debugBoi', { onStep: game => { if (!john.active) game.env.room_speed = 15; } });
+    g.env.room_speed = 60; g.tap(F1); g.frame(); assert.strictEqual(g.env.room_speed, 15);
+    g.tap(DOWN); g.tap(ENTER); assert.ok(g.render().some(c => c.text === '60 FPS'), 'Game Info shows the real speed');
+    g.tap(F1); assert.strictEqual(g.env.room_speed, 60);
+    g.frame(); assert.strictEqual(g.env.room_speed, 60);
+});
+
+bothTimings('a room change that was already waiting keeps John and freezes the new room', g => {
+    const s = scene(g); let fresh, held;
+    g.env.room_speed = 30;
+    g.kb.press(F1); g.kb.latch(); g.events.Step_1(g.c); // The room changes straight after Begin Step
+    assert.ok(g.c.frozen && !s.john.active);
+    g.changeRoom(2, () => { fresh = g.spawn('obj_COLL'); held = g.spawn('obj_pauseHANDLER', { active: false }); });
+    assert.ok(g.instances.includes(s.john) && s.john.active, 'John was carried over');
+    assert.ok(!g.instances.includes(s.enemy) && !g.c.frozen); assert.strictEqual(g.env.room_speed, 30);
+    g.kb.release(F1); g.frame();
+    assert.ok(g.c.menu_open && !g.c.frozen && fresh.steps === 1, 'the new room is drawn once first');
+    const shown = g.screen; g.frame();
+    assert.ok(g.c.frozen && !s.john.active && !fresh.active, 'the new room is frozen');
+    assert.strictEqual(g.screen, shown, 'the picture is from the new room');
+    g.tap(F1); assert.ok(s.john.active && fresh.active && !held.active);
+});
+
+bothTimings('instances placed in a room reuse their IDs, and an old list never wakes them', g => {
+    g.createPlayer('obj_john'); const placed = g.spawn('obj_peekaboo', { id: 100500 });
+    g.tap(F1); g.changeRoom(2); g.frame(); g.tap(F1);
+    let again; g.changeRoom(1, () => { again = g.spawn('obj_peekaboo', { id: placed.id, active: false }); });
+    g.frame(); g.tap(F1); g.tap(F1); assert.ok(!again.active);
+});
+
+bothTimings('a list from another room is dropped if Room End never ran', g => {
+    scene(g); g.env.room_speed = 30; g.tap(F1);
+    const id = g.c.frozen_ids[0]; g.instances = []; g.env.room = 2;
+    const held = g.spawn('obj_peekaboo', { id, active: false }), other = g.spawn('obj_COLL');
+    g.frame(); g.frame(); assert.ok(!held.active && !other.active && g.c.frozen_room === 2, 'the new room got its own freeze');
+    g.tap(F1); assert.ok(!held.active && other.active);
+});
+
+bothTimings('a room change with the menu closed does nothing', g => {
+    const s = scene(g); g.frame(); g.env.room_speed = 30; g.changeRoom(2);
+    assert.ok(s.john.active && g.env.room_speed === 30 && !g.c.frozen && g.rumble.length === 0);
+});
+
+bothTimings('rumble stops once when the game freezes, and only with a controller', g => {
+    g.tap(F1); g.tap(F1); assert.deepStrictEqual(g.rumble, []);
+    withPad(g, 1); g.tap(F1); for (let i = 0; i < 5; i++) g.frame(); g.tap(F1);
+    assert.deepStrictEqual(g.rumble, [[1, 0, 0]]);
+});
+
+bothTimings('opening and closing quickly never loses or wakes anything', g => {
+    scene(g); const before = activeIds(g);
+    for (let i = 0; i < 100; i++) { g.kb.press(F1); if (i % 3) g.frame(); g.kb.release(F1); g.frame(); }
+    if (g.c.menu_open) g.tap(F1);
+    assert.deepStrictEqual(activeIds(g), before);
+});
+
+test('the freeze leaves audio alone', () => {
+    for (const file of [FREEZE, PICTURE, path.join(SRC, 'Step_1.gml'), path.join(SRC, 'Other_5.gml')]) assert.ok(!/\baudio_/.test(fs.readFileSync(file, 'utf8')));
+});
+
+// The saved picture. g.screen describes what reaches the window under the menu.
+const clean = g => { assert.deepStrictEqual([...g.surfaces.keys()], [g.env.application_surface]); assert.strictEqual(g.buffers.size, 0); };
+// A busy scene: two scrolling backgrounds and the colour split effect flickering.
+const busyScene = g => {
+    const s = scene(g); let n = 0;
+    s.effect = g.instances.find(i => i.object_index === 'obj_chromAb');
+    Object.assign(s.effect, { redChannelOffset: 2, onStep: () => { s.effect.redChannelOffset = 2 + (++n % 7); } });
+    g.layers = [{ id: 11, h: 40, v: 0, x: 0, y: 0 }, { id: 12, h: 0, v: 0, x: 5, y: 5 }, { id: 13, h: -3, v: 2, x: 0, y: 0 }];
+    return s;
+};
+
+bothTimings('the screen stays exactly as it was until the menu closes, then moves again', g => {
+    const s = busyScene(g); g.frame(); g.frame();
+    const before = g.screen, steps = s.john.steps;
+    g.kb.press(F1); g.frame(); assert.strictEqual(g.screen, before, 'the opening frame');
+    g.kb.release(F1);
+    for (const key of [DOWN, ENTER, ESCAPE, UP]) { g.tap(key); assert.strictEqual(g.screen, before); }
+    g.kb.press(F1); g.frame();
+    const now = JSON.parse(JSON.parse(g.screen)[0]);
+    assert.ok(!g.c.menu_open && now[1].some(i => i[0] === 'obj_john' && i[2] === steps + 1), 'John is one Step further');
+    assert.deepStrictEqual(now[2], [[120, 0], [5, 5], [-9, 6]], 'the backgrounds carry on from where they stopped');
+    clean(g);
+});
+
+bothTimings('background speeds come back exactly, and still ones are left alone', g => {
+    busyScene(g); g.frame(); g.tap(F1);
+    assert.deepStrictEqual(g.layers.map(l => [l.h, l.v]), [[0, 0], [0, 0], [0, 0]]);
+    g.tap(F1); assert.deepStrictEqual(g.layers.map(l => [l.h, l.v]), [[40, 0], [0, 0], [-3, 2]]);
+});
+
+bothTimings('the picture survives losing its surface, application_surface, or both', g => {
+    busyScene(g); g.frame(); const before = g.screen; g.tap(F1);
+    for (const lose of [[g.c.picture], [g.env.application_surface], null]) {
+        for (const id of lose ?? [g.c.picture, g.env.application_surface]) g.surfaces.delete(id);
+        g.frame(); assert.strictEqual(g.screen, before);
+    }
+    g.tap(F1); clean(g);
+});
+
+bothTimings('the picture fills application_surface if its size changes', g => {
+    busyScene(g); g.frame(); const before = g.screen; g.tap(F1);
+    for (const [w, h] of [[2560, 1440], [1280, 720], [1920, 1080]]) {
+        Object.assign(g.surface(g.env.application_surface), { w, h });
+        g.frame(); assert.strictEqual(g.screen, before); assert.ok(g.blend && g.target === null, 'draw state is restored');
+    }
+});
+
+bothTimings('opening in the first frame of a room waits until that room is drawn', g => {
+    scene(g); g.frame(); const old = g.screen; g.changeRoom(2, () => g.spawn('obj_COLL'));
+    g.kb.press(F1); g.frame(); assert.ok(g.c.menu_open && !g.c.frozen); const fresh = g.screen; assert.notStrictEqual(fresh, old);
+    for (let i = 0; i < 5; i++) { g.frame(); assert.ok(g.c.frozen); assert.strictEqual(g.screen, fresh); }
+});
+
+bothTimings('a room change or a missing application_surface leaves nothing behind', g => {
+    busyScene(g); g.frame(); g.tap(F1); const scrolled = g.layers;
+    g.changeRoom(2); clean(g); assert.strictEqual(scrolled[0].h, 40);
+    g.frame(); g.tap(F1); g.surfaces.delete(g.env.application_surface);
+    g.kb.press(F1); g.frame(); assert.ok(g.c.menu_open && g.c.frozen, 'the freeze works without a picture');
+    g.kb.release(F1); g.frame(); g.tap(F1); clean(g);
+});
+
+bothTimings('opening and closing repeatedly never leaks a surface or buffer', g => {
+    busyScene(g);
+    for (let i = 0; i < 50; i++) { g.tap(F1); assert.ok(g.surfaces.size === 2 && g.buffers.size === 1); g.tap(F1); clean(g); }
+    g.tap(F1); g.events.CleanUp_0(g.c); clean(g); g.events.CleanUp_0(g.c);
+});
+
+bothTimings('putting the picture back never mixes it with the surface underneath', g => {
+    busyScene(g); g.frame(); g.tap(F1);
+    for (let i = 0; i < 5; i++) { g.frame(); assert.ok(!g.surface(g.env.application_surface).image.includes('blended'), 'drawn with blending off'); }
+    assert.ok(g.blend, 'blending is back on for the rest of the game');
+    g.blend = false; g.frame(); assert.strictEqual(g.blend, false, 'or left off, if it was off');
+});
+
+test('the mod does not use surface_copy, which turns blending on', () => {
+    for (const folder of [SRC, path.dirname(PICTURE)]) for (const file of fs.readdirSync(folder)) {
+        const code = fs.readFileSync(path.join(folder, file), 'utf8').replace(/\/\/.*/g, '');
+        assert.ok(!/\bsurface_copy/.test(code), file);
     }
 });

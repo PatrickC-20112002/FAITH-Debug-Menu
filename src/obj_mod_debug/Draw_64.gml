@@ -46,26 +46,10 @@ if (info_open)
 {
     title = "GAME INFO";
     
-    var player = noone;
-    for (var i = 0; i < array_length(players); i++)
-    {
-        if (instance_exists(players[i]))
-        {
-            player = instance_find(players[i], 0);
-            break;
-        }
-    }
-    
-    var player_name = "NONE";
-    var player_position = "NONE";
-    if (player != noone)
-    {
-        player_name = object_get_name(player.object_index);
-        player_position = string(player.x) + ", " + string(player.y);
-    }
-    
+    // The player and speed were noted when the game froze. John is inactive now,
+    // and obj_debugBoi may have changed room_speed since.
     labels = ["ROOM", "PLAYER", "POSITION", "SPEED"];
-    values = [room_get_name(room), player_name, player_position, string(room_speed) + " FPS"];
+    values = [room_get_name(room), player_name, player_position, string(frozen_speed) + " FPS"];
     colors = [c_aqua, c_aqua, c_aqua, c_aqua];
     rows = 4;
 }

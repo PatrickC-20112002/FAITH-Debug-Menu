@@ -1,25 +1,46 @@
-// Stop the game from reading controller input while the debug menu is open.
-//
-// io_clear() handles the keyboard, but not gamepads. The builder sends the
-// game's five gamepad functions through these wrappers instead. Calls made by
-// the debug menu still reach GameMaker's original functions.
-//
-// Set the block to off when the game starts, before any rooms are loaded.
+// Stop FAITH from reading the controller while the debug menu is open.
+// io_clear() only handles the keyboard, so the builder redirects the game's
+// five controller functions through these wrappers. The menu can still call
+// the original GameMaker functions to read the controller itself.
+// Start with controller input unblocked when the game launches.
 global.mod_block_gamepad = false;
 
-// Notes and the pause screen deactivate the menu object. In that case this
-// check returns false, so controller input keeps working. It also means a
-// destroyed menu cannot leave the controller blocked.
+// What is still hidden just after the menu closes. Begin Step works this out.
+global.mod_hidden_buttons = [];
+global.mod_hidden_hat = false;
+global.mod_hidden_stick = false;
+
+// Notes and the pause screen deactivate the menu object, so this check lets
+// controller input through while either of those screens is open. It also
+// means a destroyed menu can't leave controller input blocked.
 function mod_gamepad_blocked()
 {
     return instance_exists(obj_mod_debug) && global.mod_block_gamepad;
 }
 
-// When the menu is not blocking input, pass the call straight through to
-// GameMaker so normal controller behaviour stays the same.
-function mod_gamepad_button_check(slot, button)
+// The button that closed the menu stays hidden until it is released, but every
+// other button works.
+function mod_gamepad_button_hidden(button)
 {
     if (mod_gamepad_blocked())
+    {
+        return true;
+    }
+    for (var i = 0; i < array_length(global.mod_hidden_buttons); i++)
+    {
+        if (global.mod_hidden_buttons[i] == button)
+        {
+            return instance_exists(obj_mod_debug);
+        }
+    }
+    return false;
+}
+
+// If the menu isn't blocking input, let the original GameMaker function
+// handle the call as usual.
+function mod_gamepad_button_check(slot, button)
+{
+    if (mod_gamepad_button_hidden(button))
     {
         return false;
     }
@@ -28,7 +49,7 @@ function mod_gamepad_button_check(slot, button)
 
 function mod_gamepad_button_check_pressed(slot, button)
 {
-    if (mod_gamepad_blocked())
+    if (mod_gamepad_button_hidden(button))
     {
         return false;
     }
@@ -37,7 +58,7 @@ function mod_gamepad_button_check_pressed(slot, button)
 
 function mod_gamepad_button_check_released(slot, button)
 {
-    if (mod_gamepad_blocked())
+    if (mod_gamepad_button_hidden(button))
     {
         return false;
     }
@@ -46,7 +67,7 @@ function mod_gamepad_button_check_released(slot, button)
 
 function mod_gamepad_axis_value(slot, axis)
 {
-    if (mod_gamepad_blocked())
+    if (mod_gamepad_blocked() || (global.mod_hidden_stick && instance_exists(obj_mod_debug)))
     {
         return 0;
     }
@@ -55,7 +76,7 @@ function mod_gamepad_axis_value(slot, axis)
 
 function mod_gamepad_hat_value(slot, hat)
 {
-    if (mod_gamepad_blocked())
+    if (mod_gamepad_blocked() || (global.mod_hidden_hat && instance_exists(obj_mod_debug)))
     {
         return 0;
     }
